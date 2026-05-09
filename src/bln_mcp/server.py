@@ -40,6 +40,49 @@ DEFAULT_INLINE_MIMES = {
     "text/html",
 }
 
+# Server-asserted Content-Type values that mean "I don't know" and should be
+# overridden by a filename-extension guess when one is available. GCS in
+# particular returns application/octet-stream for any blob without an
+# explicit content type set at upload time, which is the common BLN case.
+_GENERIC_MIMES = {None, "", "application/octet-stream", "binary/octet-stream"}
+
+# Extension → MIME overrides for common journalism/data formats that
+# Python's stdlib `mimetypes` does not know about by default.
+_EXTRA_MIMES = {
+    ".geojson": "application/geo+json",
+    ".ndjson": "application/x-ndjson",
+    ".jsonl": "application/x-ndjson",
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".tsv": "text/tab-separated-values",
+}
+
+
+def _guess_mime_from_name(file_name: str) -> str | None:
+    """Best-effort filename → MIME, consulting our extras before stdlib."""
+    lower = file_name.lower()
+    for ext, mime in _EXTRA_MIMES.items():
+        if lower.endswith(ext):
+            return mime
+    guessed, _ = mimetypes.guess_type(file_name)
+    return guessed
+
+
+def _resolve_mime(head_mime: str | None, file_name: str) -> str:
+    """Decide the effective MIME for a downloaded file.
+
+    Server-asserted Content-Type wins, except when it's the generic
+    application/octet-stream catchall and the filename suggests something
+    more specific — in that case we trust the filename. Falls back to
+    application/octet-stream when nothing else is known.
+    """
+    guessed = _guess_mime_from_name(file_name)
+    if head_mime not in _GENERIC_MIMES:
+        return head_mime.lower()
+    if guessed:
+        return guessed.lower()
+    return "application/octet-stream"
+
 
 def _env_int(name: str, default: int) -> int:
     raw = os.environ.get(name)
@@ -197,7 +240,6 @@ def build_server() -> FastMCP:
             return {"error": f"No download URI for {file_name!r} in project {project_id!r}"}
         url = uri_obj["uri"]
 
-        guessed_mime, _ = mimetypes.guess_type(file_name)
         head_mime: str | None = None
         head_size: int | None = None
         try:
@@ -210,7 +252,7 @@ def build_server() -> FastMCP:
         except requests.RequestException as exc:
             logger.warning("HEAD failed for %s: %s", file_name, exc)
 
-        effective_mime = (head_mime or guessed_mime or "application/octet-stream").lower()
+        effective_mime = _resolve_mime(head_mime, file_name)
 
         if head_size is not None and head_size > max_inline_bytes:
             return {
