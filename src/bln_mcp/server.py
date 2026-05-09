@@ -59,6 +59,17 @@ def _env_mime_set(name: str, default: set[str]) -> set[str]:
     return {item.strip().lower() for item in raw.split(",") if item.strip()}
 
 
+def _tag_name(t: Any) -> str | None:
+    """Tags can come back as bare strings (the bln client's `_ungraphql`
+    collapses `{id, name}` to the value) or as dicts. Normalize either."""
+    if isinstance(t, str):
+        return t
+    if isinstance(t, dict):
+        name = t.get("name")
+        return name if isinstance(name, str) else None
+    return None
+
+
 def _project_summary(project: dict[str, Any]) -> dict[str, Any]:
     """Trim a project dict to the fields a chat model actually needs."""
     return {
@@ -69,7 +80,7 @@ def _project_summary(project: dict[str, Any]) -> dict[str, Any]:
         "createdAt": project.get("createdAt"),
         "updatedAt": project.get("updatedAt"),
         "fileCount": len(project.get("files") or []),
-        "tags": [t.get("name") for t in (project.get("tags") or []) if t],
+        "tags": [name for name in (_tag_name(t) for t in (project.get("tags") or [])) if name],
     }
 
 
