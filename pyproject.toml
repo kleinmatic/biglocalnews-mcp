@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "biglocalnews-mcp"
+version = "0.1.0"
+description = "MCP server for the Big Local News (biglocalnews.org) API"
+readme = "README.md"
+license = { text = "AGPL-3.0-or-later" }
+requires-python = ">=3.10"
+authors = [{ name = "Scott Klein" }]
+keywords = ["mcp", "biglocalnews", "journalism", "data"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+    "bln>=2.0.0",
+    "mcp>=1.27.0",
+    "requests>=2.31.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.5",
+]
+
+[project.scripts]
+bln-mcp = "bln_mcp.server:main"
+
+[project.urls]
+Homepage = "https://github.com/kleinmatic/biglocalnews-mcp"
+Issues = "https://github.com/kleinmatic/biglocalnews-mcp/issues"
+"BLN API client" = "https://github.com/biglocalnews/bln-python-client"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

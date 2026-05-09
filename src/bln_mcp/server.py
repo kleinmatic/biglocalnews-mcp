@@ -1,0 +1,301 @@
+"""MCP server exposing Big Local News (biglocalnews.org) as tools.
+
+Wraps the official `bln` Python client with a small, read-mostly tool surface
+suited to chat-style use. File reads are inlined when small and a recognized
+text MIME type; otherwise the caller gets a time-limited signed download URL.
+
+Configuration (env):
+
+  BLN_API_TOKEN              required — personal token from biglocalnews.org
+  BLN_TIER                   prod (default) | dev | local
+  BLN_MAX_INLINE_BYTES       default 1048576 (1 MiB)
+  BLN_INLINE_MIME_ALLOWLIST  comma-separated; default covers common text formats
+  MCP_HOST                   default 0.0.0.0
+  MCP_PORT                   default 8506
+"""
+
+from __future__ import annotations
+
+import logging
+import mimetypes
+import os
+from typing import Any
+
+import requests
+from bln import Client
+from mcp.server.fastmcp import FastMCP
+
+logger = logging.getLogger("bln_mcp")
+
+DEFAULT_INLINE_MIMES = {
+    "text/csv",
+    "text/plain",
+    "text/markdown",
+    "text/tab-separated-values",
+    "application/json",
+    "application/x-ndjson",
+    "application/geo+json",
+    "application/xml",
+    "text/xml",
+    "text/html",
+}
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("Ignoring non-integer %s=%r; using default %d", name, raw, default)
+        return default
+
+
+def _env_mime_set(name: str, default: set[str]) -> set[str]:
+    raw = os.environ.get(name)
+    if not raw:
+        return set(default)
+    return {item.strip().lower() for item in raw.split(",") if item.strip()}
+
+
+def _project_summary(project: dict[str, Any]) -> dict[str, Any]:
+    """Trim a project dict to the fields a chat model actually needs."""
+    return {
+        "id": project.get("id"),
+        "name": project.get("name"),
+        "description": project.get("description"),
+        "isOpen": project.get("isOpen"),
+        "createdAt": project.get("createdAt"),
+        "updatedAt": project.get("updatedAt"),
+        "fileCount": len(project.get("files") or []),
+        "tags": [t.get("name") for t in (project.get("tags") or []) if t],
+    }
+
+
+def _file_summary(file_obj: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "name": file_obj.get("name"),
+        "size": file_obj.get("size"),
+        "createdAt": file_obj.get("createdAt"),
+        "updatedAt": file_obj.get("updatedAt"),
+        "projectId": file_obj.get("projectId"),
+        "projectName": file_obj.get("projectName"),
+    }
+
+
+def build_server() -> FastMCP:
+    """Build a FastMCP instance wired to a BLN client.
+
+    Token, tier, host, and port are read from the environment. Raises
+    ValueError if BLN_API_TOKEN is missing.
+    """
+    token = os.environ.get("BLN_API_TOKEN")
+    if not token:
+        raise ValueError(
+            "BLN_API_TOKEN is required. Generate a personal token at "
+            "https://biglocalnews.org/ and set BLN_API_TOKEN."
+        )
+    tier = os.environ.get("BLN_TIER", "prod")
+    max_inline_bytes = _env_int("BLN_MAX_INLINE_BYTES", 1024 * 1024)
+    inline_mimes = _env_mime_set("BLN_INLINE_MIME_ALLOWLIST", DEFAULT_INLINE_MIMES)
+    host = os.environ.get("MCP_HOST", "0.0.0.0")
+    port = _env_int("MCP_PORT", 8506)
+
+    client = Client(token=token, tier=tier)
+    mcp = FastMCP("BigLocalNews", host=host, port=port)
+
+    @mcp.tool()
+    def whoami() -> dict[str, Any]:
+        """Return the BLN account associated with the configured API token.
+
+        Useful as a connectivity / auth sanity check.
+        """
+        return client.user()
+
+    @mcp.tool()
+    def list_my_projects() -> list[dict[str, Any]]:
+        """List every BLN project the configured account has access to.
+
+        Returns a trimmed summary per project (id, name, description, isOpen,
+        timestamps, file count, tags). Use `get_project` for full detail
+        including the file list.
+        """
+        return [_project_summary(p) for p in client.search_projects()]
+
+    @mcp.tool()
+    def search_projects(name_contains: str) -> list[dict[str, Any]]:
+        """Find accessible projects whose name contains `name_contains` (case-insensitive substring match).
+
+        Returns the same trimmed summary shape as `list_my_projects`.
+        """
+        needle = (name_contains or "").lower()
+        matches = client.search_projects(
+            lambda p: needle in (p.get("name") or "").lower()
+        )
+        return [_project_summary(p) for p in matches]
+
+    @mcp.tool()
+    def list_open_projects() -> list[dict[str, Any]]:
+        """List BLN projects marked open (publicly readable on the platform).
+
+        Independent of the configured account's project memberships.
+        """
+        return [_project_summary(p) for p in client.openProjects()]
+
+    @mcp.tool()
+    def get_project(project_id: str) -> dict[str, Any]:
+        """Fetch a project by id, including its file list.
+
+        Use ids returned by `list_my_projects`, `search_projects`, or
+        `list_open_projects`.
+        """
+        project = client.get_project_by_id(project_id)
+        summary = _project_summary(project)
+        summary["files"] = [_file_summary(f) for f in (project.get("files") or [])]
+        return summary
+
+    @mcp.tool()
+    def list_my_groups() -> list[dict[str, Any]]:
+        """List BLN groups the configured account belongs to."""
+        return [
+            {
+                "id": (v.get("group") or {}).get("id"),
+                "name": (v.get("group") or {}).get("name"),
+                "description": (v.get("group") or {}).get("description"),
+                "role": v.get("role"),
+            }
+            for v in client.groupRoles()
+        ]
+
+    @mcp.tool()
+    def read_file(project_id: str, file_name: str) -> dict[str, Any]:
+        """Fetch a file's contents inline if small and a recognized text format.
+
+        Returns one of:
+          - {"content": str, "mime_type": str, "size_bytes": int, ...}
+              when the file is within the size cap and an allowlisted text MIME.
+          - {"error": str, "download_url": str, "expires": "signed URL — fetch promptly"}
+              when too large or non-text. Use the URL or call
+              `get_file_download_url` for a fresh one.
+
+        Size cap and MIME allowlist are deployment-configured.
+        """
+        uri_obj = client.createFileDownloadUri(project_id, file_name)
+        if not uri_obj or not uri_obj.get("uri"):
+            return {"error": f"No download URI for {file_name!r} in project {project_id!r}"}
+        url = uri_obj["uri"]
+
+        guessed_mime, _ = mimetypes.guess_type(file_name)
+        head_mime: str | None = None
+        head_size: int | None = None
+        try:
+            head = requests.head(url, allow_redirects=True, timeout=15)
+            if head.ok:
+                head_mime = (head.headers.get("Content-Type") or "").split(";")[0].strip().lower() or None
+                cl = head.headers.get("Content-Length")
+                if cl and cl.isdigit():
+                    head_size = int(cl)
+        except requests.RequestException as exc:
+            logger.warning("HEAD failed for %s: %s", file_name, exc)
+
+        effective_mime = (head_mime or guessed_mime or "application/octet-stream").lower()
+
+        if head_size is not None and head_size > max_inline_bytes:
+            return {
+                "error": (
+                    f"File is {head_size} bytes, exceeds inline cap of "
+                    f"{max_inline_bytes} bytes."
+                ),
+                "mime_type": effective_mime,
+                "size_bytes": head_size,
+                "download_url": url,
+                "expires": "signed URL — fetch promptly",
+            }
+
+        if effective_mime not in inline_mimes:
+            return {
+                "error": (
+                    f"MIME type {effective_mime!r} is not in the inline allowlist."
+                ),
+                "mime_type": effective_mime,
+                "size_bytes": head_size,
+                "download_url": url,
+                "expires": "signed URL — fetch promptly",
+            }
+
+        try:
+            resp = requests.get(url, timeout=60, stream=True)
+            resp.raise_for_status()
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_content(chunk_size=64 * 1024):
+                if not chunk:
+                    continue
+                chunks.append(chunk)
+                total += len(chunk)
+                if total > max_inline_bytes:
+                    return {
+                        "error": (
+                            f"File exceeded inline cap of {max_inline_bytes} bytes "
+                            "while streaming."
+                        ),
+                        "mime_type": effective_mime,
+                        "size_bytes": total,
+                        "download_url": url,
+                        "expires": "signed URL — fetch promptly",
+                    }
+            body = b"".join(chunks)
+        except requests.RequestException as exc:
+            return {"error": f"Download failed: {exc}"}
+
+        try:
+            text = body.decode("utf-8")
+        except UnicodeDecodeError:
+            return {
+                "error": "File is not valid UTF-8 text.",
+                "mime_type": effective_mime,
+                "size_bytes": len(body),
+                "download_url": url,
+                "expires": "signed URL — fetch promptly",
+            }
+
+        return {
+            "content": text,
+            "mime_type": effective_mime,
+            "size_bytes": len(body),
+            "project_id": project_id,
+            "file_name": file_name,
+        }
+
+    @mcp.tool()
+    def get_file_download_url(project_id: str, file_name: str) -> dict[str, Any]:
+        """Return a fresh signed download URL for a file, without fetching it.
+
+        Use when `read_file` indicated the file was too large or non-text, or
+        when you just want to hand the URL to the user.
+        """
+        uri_obj = client.createFileDownloadUri(project_id, file_name)
+        if not uri_obj or not uri_obj.get("uri"):
+            return {"error": f"No download URI for {file_name!r} in project {project_id!r}"}
+        return {
+            "download_url": uri_obj["uri"],
+            "expires": "signed URL — fetch promptly",
+            "project_id": project_id,
+            "file_name": file_name,
+        }
+
+    return mcp
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=os.environ.get("LOG_LEVEL", "INFO"),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    server = build_server()
+    server.run(transport="streamable-http")
+
+
+if __name__ == "__main__":
+    main()
