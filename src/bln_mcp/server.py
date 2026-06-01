@@ -24,8 +24,19 @@ from typing import Any
 import requests
 from bln import Client
 from mcp.server.fastmcp import FastMCP
+from starlette.types import Receive, Scope, Send
 
 logger = logging.getLogger("bln_mcp")
+
+# HTTP methods the MCP streamable-http transport actually services:
+# POST (client→server messages), GET (server→client SSE stream), DELETE
+# (session termination). Everything else (HEAD, OPTIONS, PUT, …) is answered
+# 405 by the transport — but only *after* the session manager has allocated a
+# transport/session and registered it in its in-memory table. Those sessions
+# for never-initialized connections are never reaped, so each such request
+# leaks ~35 KB. We reject unsupported methods here, before allocation. See
+# _reject_unsupported_methods.
+_MCP_METHODS = frozenset({"POST", "GET", "DELETE"})
 
 DEFAULT_INLINE_MIMES = {
     "text/csv",
@@ -341,13 +352,69 @@ def build_server() -> FastMCP:
     return mcp
 
 
+def _reject_unsupported_methods(app: Any) -> Any:
+    """ASGI guard that 405s non-MCP HTTP methods before session allocation.
+
+    The streamable-http session manager creates and registers a transport for
+    every inbound HTTP request that lacks a session id *before* it inspects the
+    method, then hands off to the transport which 405s anything that isn't
+    POST/GET/DELETE. Those orphaned transports are never reaped (no session
+    lifecycle ever completes, the idle timeout is unset), so a repeated probe
+    such as ``HEAD /mcp`` — e.g. a Docker HEALTHCHECK — leaks one session per
+    request until the host runs out of memory.
+
+    We intercept unsupported methods here and answer 405 directly, so the
+    request never reaches the session manager and no transport is allocated.
+    Supported methods pass through untouched, preserving the normal MCP
+    lifecycle (initialize → tool calls → streaming).
+    """
+
+    async def guarded(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope["method"] not in _MCP_METHODS:
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 405,
+                    "headers": [
+                        (b"allow", b"GET, POST, DELETE"),
+                        (b"content-type", b"application/json"),
+                    ],
+                }
+            )
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": b'{"error":"Method Not Allowed"}',
+                }
+            )
+            return
+        await app(scope, receive, send)
+
+    return guarded
+
+
+def build_app(server: FastMCP | None = None) -> Any:
+    """Return the Starlette ASGI app for the streamable-http transport,
+    wrapped in the unsupported-method guard."""
+    server = server or build_server()
+    return _reject_unsupported_methods(server.streamable_http_app())
+
+
 def main() -> None:
+    import uvicorn
+
     logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO"),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
     server = build_server()
-    server.run(transport="streamable-http")
+    app = build_app(server)
+    uvicorn.run(
+        app,
+        host=server.settings.host,
+        port=server.settings.port,
+        log_level=os.environ.get("LOG_LEVEL", "INFO").lower(),
+    )
 
 
 if __name__ == "__main__":
